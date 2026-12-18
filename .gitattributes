@@ -1,2 +1,4 @@
-# The vector file is pinned by its sha256: keep its bytes (LF line endings) on every checkout.
+# Check out every text file with LF on every platform: test/mutations.mjs patches the source by exact text.
+* text=auto eol=lf
+# The vector file is pinned by its sha256: keep its bytes on every checkout.
 vectors/** -text
