@@ -1,0 +1,2 @@
+# The vector file is pinned by its sha256: keep its bytes (LF line endings) on every checkout.
+vectors/** -text

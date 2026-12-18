@@ -1,0 +1,19 @@
+x402-payto-manifest-verify
+Copyright (c) 2026 OceanAlt
+
+The code in this repository (payto-manifest.ts, run.mjs and test/) is released under the MIT License
+(see LICENSE).
+
+This repository also contains material from x402-payto-manifest-vectors
+(https://github.com/johnInarti/x402-payto-manifest-vectors), licensed under the Apache License,
+Version 2.0. A copy of that license is in vectors/LICENSE.
+
+- vectors/v1.4.0.json is an unmodified copy of vectors/manifest-vectors.json at release tag v1.4.0
+  (commit 259128c4f5277ea2001fb30d888ba2e712798b05),
+  sha256 efcd371f8ece325496a8818c7e68e8b9043b283067f49163b71e759dbf238008.
+- The ML-DSA-65 self-test constants at the end of payto-manifest.ts (public key, signed message and
+  signature) are taken from the vector "mldsa65-valid" in that file, unchanged.
+- test/mutations.mjs re-implements the seven sabotage modes described in that project's PROPOSAL.md
+  and checks them against the failing cases recorded in its verificador/resultados.txt at v1.4.0.
+
+The upstream repository has no NOTICE file.
