@@ -1,6 +1,6 @@
 {
   "name": "x402-payto-manifest-verify",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Independent verifier for the x402 signed payout manifest (x402-foundation/x402#4564), checked against the v1.4.0 conformance vectors.",
   "license": "MIT",

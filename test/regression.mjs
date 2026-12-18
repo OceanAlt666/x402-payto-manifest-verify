@@ -56,6 +56,39 @@ if (simIdx >= 0) {
   process.exit(0);
 }
 
+// ── Child mode: a DNS lookup that returns a promise must not leave a rejection unhandled ──────────
+// The listener only counts: the exit code is 3 if any rejection went unhandled, 0 otherwise.
+const dnsIdx = args.indexOf("--dns-promise");
+if (dnsIdx >= 0) {
+  const mode = args[dnsIdx + 1];
+  let unhandled = 0;
+  process.on("unhandledRejection", () => { unhandled++; });
+  const impl = await import(implUrl);
+  const input = vector("valid-v7-warm").input;
+  const kid = Object.keys(input.dns)[0];
+  // Each entry builds the dns argument only when its mode runs.
+  const lookups = {
+    "resolve": () => () => Promise.resolve(input.dns[kid]),
+    "reject": () => () => Promise.reject(new Error("SERVFAIL")),
+    "async-throw": () => async () => { throw new Error("timeout"); },
+    "late-reject": () => () => new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5)),
+    "map-value-rejects": () => ({ [kid]: Promise.reject(new Error("SERVFAIL")) }),
+    "thenable-rejects": () => () => ({ then: (_, reject) => reject(new Error("SERVFAIL")) }),
+  };
+  let out = {};
+  if (mode === "control") {
+    Promise.reject(new Error("control")); // proves the listener sees an unhandled rejection
+  } else {
+    if (!(mode in lookups)) throw new Error(`unknown mode ${mode}`);
+    const r = impl.verifyPaytoManifest({ ...input, dns: lookups[mode]() });
+    out = { outcome: r.outcome, reason: r.reason, rollback_reason: r.rollback_reason, binding: r.binding };
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setImmediate(resolve));
+  console.log(JSON.stringify({ ...out, unhandled }));
+  process.exit(unhandled ? 3 : 0);
+}
+
 const impl = await import(implUrl);
 const { verifyPaytoManifest, nextClientState, resourceOrigin } = impl;
 const mlDsa65Support = impl.mlDsa65Support ?? (() => "unknown");
@@ -143,6 +176,34 @@ expect("client: omitted fields are no state (cold)", run({ client: {} }), { outc
 expect("client: 2^53-1 is accepted", run({ client: { highest_seen: 2 ** 53 - 1, pinned_floor: null } }), { outcome: "refused-rollback", reason: "below-highest-seen" });
 
 const okRes = run();
+// The client state must be a plain record (prototype Object.prototype or null). Anything else is damaged,
+// not "no state": an array would otherwise read as two omitted fields, i.e. a cold client.
+const notRecords = [
+  ["[]", []],
+  ["[7, null]", [7, null]],
+  ["an array carrying the two fields", Object.assign([], { highest_seen: 7, pinned_floor: null })],
+  ["a function", () => {}],
+  ["a function carrying the two fields", Object.assign(() => {}, { highest_seen: 7, pinned_floor: null })],
+  ["a Date", new Date(0)],
+  ["a Map", new Map([["highest_seen", 7], ["pinned_floor", null]])],
+  ["a Set", new Set()],
+  ["a promise (store.get without await)", Promise.resolve({ highest_seen: 7, pinned_floor: null })],
+  ["a boxed number", Object(7)],
+  ["a RegExp", /x/],
+  ["a class instance", new (class State { highest_seen = 7; pinned_floor = null; })()],
+  ["an object inheriting the fields", Object.create({ highest_seen: 7, pinned_floor: null })],
+];
+for (const [label, bad] of notRecords) {
+  expect(`client: ${label} is client-state-invalid, not a cold client`, run({ client: bad }),
+    { outcome: "client-state-invalid", reason: "client-state-not-record", freshness: null, rollback: "not-checked", rollback_reason: "client-state-invalid", binding: "unchecked", sequence: null });
+  expectThat(`nextClientState: ${label} is returned as it is`, () => nextClientState(bad, okRes) === bad);
+}
+expect("client: undefined client object", safe(() => verifyPaytoManifest({ ...vector("valid-v7-warm").input, client: undefined })), { outcome: "client-state-invalid", reason: "client-state-missing" });
+const nullProto = Object.assign(Object.create(null), { highest_seen: 7, pinned_floor: null });
+expect("client: a null-prototype record is accepted", run({ client: nullProto }), VERIFIED);
+expect("client: a record from JSON.parse is accepted", run({ client: JSON.parse('{"highest_seen":7,"pinned_floor":null}') }), VERIFIED);
+expect("client: a record from structuredClone is accepted", run({ client: structuredClone(WARM) }), VERIFIED);
+
 expectThat("nextClientState: valid state rises to the verified sequence", () => same(nextClientState({ highest_seen: 3, pinned_floor: null }, okRes), { highest_seen: 7, pinned_floor: null }));
 expectThat("nextClientState: never lowers", () => same(nextClientState({ highest_seen: 9, pinned_floor: 2 }, okRes), { highest_seen: 9, pinned_floor: 2 }));
 for (const bad of [NaN, -1, 1.5, "9", Infinity]) {
@@ -155,6 +216,33 @@ for (const seq of [NaN, -1, 1.5, "9", Infinity, 2 ** 53]) {
 }
 expectThat("nextClientState: a null client is not rebuilt", () => nextClientState(null, okRes) === null);
 expectThat("nextClientState: client-state-invalid result changes nothing", () => Object.is(nextClientState({ highest_seen: NaN, pinned_floor: null }, run({ client: { highest_seen: NaN, pinned_floor: null } })).highest_seen, NaN));
+
+// ── mergeClientState: saving never lowers a floor, whatever order concurrent requests finish in ────
+const merge = (stored, next) => impl.mergeClientState(stored, next);
+const S = (highest_seen, pinned_floor = null) => ({ highest_seen, pinned_floor });
+expectThat("merge: a higher sequence is saved", () => same(merge(S(7), S(9)), S(9)));
+expectThat("merge: a lower sequence never lowers highest_seen", () => same(merge(S(9), S(6)), S(9)));
+expectThat("merge: pinned_floor is never lowered (next carries an older null)", () => same(merge(S(9, 4), S(9)), S(9, 4)));
+expectThat("merge: pinned_floor is never lowered (next carries a lower value)", () => same(merge(S(9, 4), S(9, 2)), S(9, 4)));
+expectThat("merge: pinned_floor may rise", () => same(merge(S(5, 3), S(5, 4)), S(5, 4)));
+expectThat("merge: empty stored state takes the new one", () => same(merge(S(null), S(7)), S(7)));
+expectThat("merge: 0 is a floor, not empty", () => same(merge(S(0, 0), S(null)), S(0, 0)));
+expectThat("merge: omitted fields count as null", () => same(merge({}, S(7)), S(7)));
+for (const [label, bad] of [["NaN highest_seen", S(NaN)], ["negative pinned_floor", S(1, -1)], ["an array", []], ["null", null], ["a promise", Promise.resolve(S(7))]]) {
+  expectThat(`merge: damaged stored state (${label}) gives null, nothing to save`, () => merge(bad, S(7)) === null);
+  expectThat(`merge: damaged new state (${label}) gives null, nothing to save`, () => merge(S(7), bad) === null);
+}
+{
+  // Two payments read highest_seen 5 at the same time; one verifies sequence 7, the other sequence 6.
+  // 7 is saved first, 6 second. A plain put would leave 6; merging with the stored value keeps 7.
+  const seq7 = run({ manifest: signed({ sequence: 7 }), client: S(5) });
+  const seq6 = run({ manifest: signed({ sequence: 6 }), client: S(5), dns: { [`s1._x402key.${HOST}`]: [RECORD.replace("min=7", "min=0")] } });
+  expectThat("merge: concurrent saves in the wrong order keep the highest sequence", () => {
+    let stored = S(5);
+    for (const res of [seq7, seq6]) stored = merge(stored, nextClientState(S(5), res));
+    return seq7.sequence === 7 && seq6.sequence === 6 && same(stored, S(7));
+  });
+}
 
 // ── P1-2 asset: CAIP-19 structure, chain = network, only an ERC-20 contract address ignores case ──
 const withAsset = (asset, extra = {}) => signed({ entries: [{ network: "eip155:8453", address: PAYTO, asset, ...extra }] });
@@ -268,6 +356,19 @@ for (const [name, dns] of lookups) {
 }
 expect("dns: failed lookup passes a #4524 result through (rule 4)", run({ dns: () => { throw new Error("timeout"); }, p: "verified" }), { outcome: "not-checked", binding: "verified" });
 expect("dns: a name with no records is still no-key-record", run({ dns: () => null }), { outcome: "not-checked", reason: "no-key-record" });
+// A lookup that returns a promise: same result, and a rejection of that promise never goes unhandled.
+// Each case runs in its own process; exit code 3 means an unhandled rejection reached the process.
+function dnsPromiseChild(mode) {
+  const r = spawnSync(process.execPath, [here, "--dns-promise", mode, ...(implPath ? ["--impl", implPath] : [])], { encoding: "utf8" });
+  let out;
+  try { out = JSON.parse(r.stdout.trim().split("\n").pop()); } catch { out = { error: (r.stderr || r.stdout).slice(0, 300) }; }
+  return { ...out, status: r.status };
+}
+const DNS_PROMISE = { outcome: "not-checked", reason: "dns-lookup-failed", rollback_reason: "dns-lookup-failed", binding: "unchecked", unhandled: 0, status: 0 };
+for (const mode of ["resolve", "reject", "async-throw", "late-reject", "map-value-rejects", "thenable-rejects"]) {
+  expect(`dns: lookup promise (${mode}) is dns-lookup-failed, no unhandled rejection, exit 0`, dnsPromiseChild(mode), DNS_PROMISE);
+}
+expect("dns: the unhandled-rejection probe itself works (control)", dnsPromiseChild("control"), { unhandled: 1, status: 3 });
 
 // ── Nesting: counted in containers, root included; empty and non-empty share the limit ──────────
 const nest = (n, inner) => (n === 0 ? inner : [nest(n - 1, inner)]);

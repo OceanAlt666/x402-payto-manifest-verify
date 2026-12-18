@@ -83,6 +83,12 @@ const REGRESSIONS = [
   { name: "crypto exception reported as bad-signature", patches: [["  } catch {\n    return \"error\";\n  }", "  } catch {\n    return \"invalid\";\n  }"]] },
   { name: "DNS lookup exception escapes", patches: [["  } catch {\n    return null;\n  }", "  } catch (e) {\n    throw e;\n  }"]] },
   { name: "nesting limit off by one", patches: [['if ((c === "{" || c === "[") && depth >= MAX_NESTING) fail();', 'if ((c === "{" || c === "[") && depth > MAX_NESTING) fail();']] },
+  { name: "DNS promise rejection left unhandled", patches: [["      Promise.resolve(r).then(undefined, () => undefined);\n", ""]] },
+  { name: "client state accepted when not a plain record", patches: [['  if (!isRecord(client)) return { ok: false, reason: "client-state-not-record" };\n', ""]] },
+  { name: "merge saves the newer state as it is", patches: [[
+    "return { highest_seen: max(a.highest_seen, b.highest_seen), pinned_floor: max(a.pinned_floor, b.pinned_floor) };",
+    "return { highest_seen: b.highest_seen, pinned_floor: b.pinned_floor };",
+  ]] },
 ];
 
 function mutate(patches) {

@@ -7,8 +7,8 @@
  * https://github.com/johnInarti/x402-payto-manifest-vectors, release v1.4.0).
  *
  * Pure function: no network, no storage, no clock. The caller fetches the manifest body, resolves the TXT
- * records, loads the client state for the origin, and persists nextClientState() before it signs a payment
- * (PROPOSAL.md, "Client state").
+ * records, loads the client state for the paying identity and origin, and persists nextClientState(), merged
+ * with the stored state by mergeClientState(), before it signs a payment (PROPOSAL.md, "Client state").
  *
  * Only Node's built-in crypto is used. Node's documentation lists ML-DSA keys and signatures from v24.6.0,
  * but support is decided at run time by a known-answer self-test, not by the version number. Where ML-DSA-65
@@ -78,6 +78,9 @@ export type ManifestRequest = {
  * TXT records: owner name -> strings at that name, each already joined from its character strings.
  * A function must be synchronous: return the strings, [] or null when the name has no TXT records, and throw
  * when the lookup itself failed (SERVFAIL, timeout). A name missing from a map has no TXT records.
+ * A promise (or other thenable), returned by the function or found in the map, is a failed lookup: the result
+ * is not-checked / dns-lookup-failed, and the verifier attaches a handler so that its rejection is never
+ * unhandled. Resolve the records first and pass the strings.
  */
 export type TxtLookup =
   | Readonly<Record<string, readonly string[]>>
@@ -88,7 +91,8 @@ export type ManifestInput = {
   /** Body of /.well-known/x402-payto-manifest.json, decoded as UTF-8; null or undefined = 404, no manifest. */
   manifest_text: string | null | undefined;
   dns: TxtLookup;
-  /** State stored under resourceOrigin(request.resource).origin. */
+  /** State stored under the paying identity and resourceOrigin(request.resource).origin. Must be a plain
+   *  record (prototype Object.prototype or null); anything else gives client-state-invalid. */
   client: ManifestClientState;
   /** The caller's own #4524 result for the plain payout proof, if it has one. */
   payout_proof_4524?: Binding4524 | null;
@@ -138,12 +142,20 @@ export function resourceOrigin(resource: unknown): { origin: string | null; host
 // ── Client state ─────────────────────────────────────────────────────────────────────────────────
 const isFloor = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 type ReadState = { ok: true; highest_seen: number | null; pinned_floor: number | null } | { ok: false; reason: string };
-/** null or undefined = no value; 0..2^53-1 = a value (0 included); anything else = damaged. */
+/** A plain record: not an array, function, Date, Map, promise, class instance or the like. */
+function isRecord(v: unknown): v is Record<string, unknown> {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+/** The state must be a plain record. In it, each field (own properties only) is null or omitted = no value,
+ *  0..2^53-1 = a value (0 included), anything else = damaged. */
 function readClientState(client: unknown): ReadState {
-  if (client === null || typeof client !== "object") return { ok: false, reason: "client-state-missing" };
-  const c = client as Record<string, unknown>;
+  if (client === null || client === undefined) return { ok: false, reason: "client-state-missing" };
+  if (!isRecord(client)) return { ok: false, reason: "client-state-not-record" };
+  const c = client;
   const read = (k: string): number | null | undefined => {
-    const v = c[k];
+    const v = Object.prototype.hasOwnProperty.call(c, k) ? c[k] : undefined;
     if (v === null || v === undefined) return null;
     return isFloor(v) ? v + 0 : undefined; // + 0 turns -0 into 0
   };
@@ -433,13 +445,24 @@ export function parseKeyRecord(s: string): KeyRecord | null {
   return { alg: f.alg, min, ...("k" in f ? { k: f.k } : { h: f.h }) };
 }
 
-/** The caller's lookup is outside our control: a throw, a promise or a non-string value is a failed lookup. */
+/** A promise or other thenable. Reading `then` may run a getter, so call this inside a try. */
+function isThenable(v: unknown): v is PromiseLike<unknown> {
+  return v !== null && (typeof v === "object" || typeof v === "function") && typeof (v as { then?: unknown }).then === "function";
+}
+
+/** The caller's lookup is outside our control: a throw, a promise or a non-string value is a failed lookup.
+ *  A promise is not awaited; it gets a rejection handler, so that a lookup failing later cannot become an
+ *  unhandled rejection in the caller's process. */
 function lookupTxt(dns: unknown, name: string): readonly string[] | null {
   try {
     let r: unknown;
     if (typeof dns === "function") r = dns(name);
     else if (dns !== null && typeof dns === "object") r = Object.prototype.hasOwnProperty.call(dns, name) ? (dns as Record<string, unknown>)[name] : undefined;
     else return null;
+    if (isThenable(r)) {
+      Promise.resolve(r).then(undefined, () => undefined);
+      return null;
+    }
     if (r === null || r === undefined) return [];
     if (!Array.isArray(r) || !r.every(isStr)) return null;
     return r;
@@ -666,6 +689,8 @@ export function verifyPaytoManifest(input: ManifestInput): ManifestResult {
  * Client state after one fetch. highest_seen rises to the higher value only when steps 1 to 8 passed
  * (result.sequence is set: verified, not-checked-cold-floor, binding-mismatch, excluded, not-listed).
  * Nothing lowers or clears it. A damaged state is returned unchanged, never rebuilt: the caller restores it.
+ * The result is relative to the state passed in; when saving, merge it with the state stored at that moment
+ * (mergeClientState), since another payment may have raised the floor meanwhile.
  */
 export function nextClientState(client: ManifestClientState, result: ManifestResult): ManifestClientState {
   const state = readClientState(client);
@@ -674,6 +699,20 @@ export function nextClientState(client: ManifestClientState, result: ManifestRes
   if (!isFloor(result.sequence)) return { ...client };
   const highest_seen = state.highest_seen === null ? result.sequence : Math.max(state.highest_seen, result.sequence);
   return { ...client, highest_seen };
+}
+
+/**
+ * The state to save: `stored` is what the store holds now (read inside the same transaction or lock as the
+ * write), `next` is what nextClientState() returned for this fetch. Each of highest_seen and pinned_floor
+ * becomes the higher of the two, so a save never lowers either, whatever order concurrent payments finish in.
+ * Returns null when either state is damaged: save nothing and stop automatic payment for this origin.
+ */
+export function mergeClientState(stored: ManifestClientState, next: ManifestClientState): ManifestClientState | null {
+  const a = readClientState(stored);
+  const b = readClientState(next);
+  if (!a.ok || !b.ok) return null;
+  const max = (x: number | null, y: number | null) => (x === null ? y : y === null ? x : Math.max(x, y));
+  return { highest_seen: max(a.highest_seen, b.highest_seen), pinned_floor: max(a.pinned_floor, b.pinned_floor) };
 }
 
 // ── ML-DSA-65 known-answer self-test data ────────────────────────────────────────────────────────
